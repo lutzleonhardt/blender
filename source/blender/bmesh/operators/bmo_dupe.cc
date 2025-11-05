@@ -553,7 +553,7 @@ void bmo_spin_exec(BMesh *bm, BMOperator *op)
   float cent[3], dvec[3];
   float axis[3];
   float rmat[3][3];
-  float phi;
+  float total_angle;
   int steps, do_dupli, a;
   bool use_dvec;
 
@@ -563,13 +563,11 @@ void bmo_spin_exec(BMesh *bm, BMOperator *op)
   BMO_slot_vec_get(op->slots_in, "dvec", dvec);
   use_dvec = !is_zero_v3(dvec);
   steps = BMO_slot_int_get(op->slots_in, "steps");
-  phi = BMO_slot_float_get(op->slots_in, "angle") / steps;
+  total_angle = BMO_slot_float_get(op->slots_in, "angle");
   do_dupli = BMO_slot_bool_get(op->slots_in, "use_duplicate");
   const bool use_normal_flip = BMO_slot_bool_get(op->slots_in, "use_normal_flip");
   /* Caller needs to perform other sanity checks (such as the spin being 360d). */
   const bool use_merge = BMO_slot_bool_get(op->slots_in, "use_merge") && steps >= 3;
-
-  axis_angle_normalized_to_mat3(rmat, axis, phi);
 
   BMVert **vtable = nullptr;
   if (use_merge) {
@@ -590,8 +588,14 @@ void bmo_spin_exec(BMesh *bm, BMOperator *op)
 
   BMO_slot_copy(op, slots_in, "geom", op, slots_out, "geom_last.out");
   for (a = 0; a < steps; a++) {
+    /* Calculate rotation matrix for this step based on absolute angle to avoid error accumulation.
+     * Each vertex should be at angle (total_angle * (a + 1) / steps) from the original position. */
+    float angle_step = total_angle * float(a + 1) / float(steps);
+    axis_angle_normalized_to_mat3(rmat, axis, angle_step);
+
     if (do_dupli) {
-      BMO_op_initf(bm, &dupop, op->flag, "duplicate geom=%S", op, "geom_last.out");
+      /* Duplicate from original geometry and rotate to absolute angle to avoid error accumulation. */
+      BMO_op_initf(bm, &dupop, op->flag, "duplicate geom=%S", op, "geom");
       BMO_op_exec(bm, &dupop);
       BMO_op_callf(bm,
                    op->flag,
@@ -606,6 +610,11 @@ void bmo_spin_exec(BMesh *bm, BMOperator *op)
       BMO_op_finish(bm, &dupop);
     }
     else {
+      /* For extrude mode, calculate incremental rotation from previous step. */
+      float angle_prev = total_angle * float(a) / float(steps);
+      float angle_delta = angle_step - angle_prev;
+      axis_angle_normalized_to_mat3(rmat, axis, angle_delta);
+
       BMO_op_initf(bm,
                    &extop,
                    op->flag,
@@ -684,11 +693,13 @@ void bmo_spin_exec(BMesh *bm, BMOperator *op)
     }
 
     if (use_dvec) {
-      mul_m3_v3(rmat, dvec);
+      /* Recalculate translation vector for this step. */
+      float dvec_step[3];
+      mul_v3_m3v3(dvec_step, rmat, dvec);
       BMO_op_callf(bm,
                    op->flag,
                    "translate vec=%v space=%s verts=%S",
-                   dvec,
+                   dvec_step,
                    op,
                    "space",
                    op,
